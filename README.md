@@ -70,4 +70,4 @@ Carol;Async runtimes
 
 ## Licence
 
-MIT [LICENCE](./LICENCE)
+[MIT](./LICENCE)
