@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
                 discord::commands::schedule(),
                 discord::commands::item(),
                 discord::commands::config(),
+                discord::commands::test(),
             ],
             event_handler: |framework, event| Box::pin(event_handler(framework, event)),
             on_error: |error| Box::pin(on_error(error)),
@@ -41,6 +42,12 @@ async fn main() -> anyhow::Result<()> {
         })
         .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
+                let reminder_http = ctx.http.clone();
+                let reminder_pool = data.pool.clone();
+                tokio::spawn(async move {
+                    discord::reminders::run(reminder_http, reminder_pool).await;
+                });
+
                 if let Some(guild_id) = guild_id {
                     poise::builtins::register_in_guild(
                         ctx,

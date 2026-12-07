@@ -35,7 +35,11 @@ pub async fn create(
     #[description = "Schedule title"] title: String,
     #[description = "Recurring class day"] class_day: ClassDay,
     #[description = "First class date (YYYY-MM-DD)"] start_date: String,
-    #[description = "Optional CSV file with who;theme rows"] file: Option<serenity::Attachment>,
+    #[description = "IANA timezone for reminder times (default UTC), e.g. Europe/Berlin"]
+    timezone: Option<String>,
+    #[description = "Optional CSV file with who;theme;discord_ids rows"] file: Option<
+        serenity::Attachment,
+    >,
 ) -> Result<(), Error> {
     ensure_admin(ctx).await?;
     let guild_id = guild_id(ctx)?;
@@ -46,6 +50,14 @@ pub async fn create(
     }
     let weekday = class_day.iso_weekday();
     let start = parse_date(&start_date)?;
+    let timezone = timezone.unwrap_or_else(|| "UTC".to_string());
+    let timezone = timezone.trim().to_string();
+    if timezone.parse::<chrono_tz::Tz>().is_err() {
+        return Err(DomainError::InvalidInput(format!(
+            "unknown timezone {timezone:?}; use an IANA name such as Europe/Berlin"
+        ))
+        .into());
+    }
 
     ctx.defer_ephemeral().await?;
 
@@ -54,7 +66,7 @@ pub async fn create(
             let bytes = file.download().await?;
             csv_import::parse(&bytes)?
                 .into_iter()
-                .map(|entry| (entry.who, entry.theme))
+                .map(|entry| (entry.who, entry.theme, entry.discord_ids))
                 .collect::<Vec<_>>()
         }
         None => Vec::new(),
@@ -70,7 +82,7 @@ pub async fn create(
                 channel_id: channel.id.get() as i64,
                 title: &title,
                 class_weekday: weekday,
-                timezone: "UTC",
+                timezone: &timezone,
                 start_date: start,
                 log_channel_id: None,
             },
@@ -134,7 +146,7 @@ pub async fn import(
     let bytes = file.download().await?;
     let entries = csv_import::parse(&bytes)?
         .into_iter()
-        .map(|entry| (entry.who, entry.theme))
+        .map(|entry| (entry.who, entry.theme, entry.discord_ids))
         .collect::<Vec<_>>();
 
     let actor = actor_id(ctx);
@@ -503,6 +515,59 @@ pub async fn log_channel(
     let text = match channel_id {
         Some(channel_id) => format!("Audit logging set to <#{channel_id}>."),
         None => "Audit logging disabled for this server.".to_string(),
+    };
+    ack(ctx, text).await
+}
+
+#[poise::command(slash_command, subcommands("test_ping", "test_dm"))]
+/// Test reminder delivery.
+pub async fn test(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+#[poise::command(slash_command, rename = "ping")]
+/// Send the channel reminder ping for a presentation item.
+pub async fn test_ping(
+    ctx: Context<'_>,
+    #[description = "Presentation item ID"] item_id: i64,
+) -> Result<(), Error> {
+    ensure_admin(ctx).await?;
+    let guild = guild_id(ctx)?;
+    {
+        let conn = ctx.data().pool.get()?;
+        ensure_item_in_guild(&conn, item_id, guild)?;
+    }
+    ctx.defer_ephemeral().await?;
+
+    let sent = crate::discord::reminders::test_ping(ctx.http(), &ctx.data().pool, item_id).await?;
+    let text = if sent == 0 {
+        "No unmuted presenters with Discord IDs are attached to that item.".to_string()
+    } else {
+        format!("Sent a channel reminder mentioning {sent} presenter(s).")
+    };
+    ack(ctx, text).await
+}
+
+#[poise::command(slash_command, rename = "dm")]
+/// Send a reminder DM to each presenter of a presentation item.
+pub async fn test_dm(
+    ctx: Context<'_>,
+    #[description = "Presentation item ID"] item_id: i64,
+) -> Result<(), Error> {
+    ensure_admin(ctx).await?;
+    let guild = guild_id(ctx)?;
+    {
+        let conn = ctx.data().pool.get()?;
+        ensure_item_in_guild(&conn, item_id, guild)?;
+    }
+    ctx.defer_ephemeral().await?;
+
+    let (sent, failed) =
+        crate::discord::reminders::test_dm(ctx.http(), &ctx.data().pool, item_id).await?;
+    let text = if sent == 0 && failed == 0 {
+        "No unmuted presenters with Discord IDs are attached to that item.".to_string()
+    } else {
+        format!("Sent {sent} reminder DM(s); {failed} failed.")
     };
     ack(ctx, text).await
 }

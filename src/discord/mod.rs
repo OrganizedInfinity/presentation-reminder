@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod commands;
 pub mod components;
+pub mod reminders;
 pub mod render;
 
 use poise::serenity_prelude as serenity;

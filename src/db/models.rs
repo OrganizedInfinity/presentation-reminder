@@ -106,3 +106,10 @@ pub struct Item {
     pub done_at: Option<DateTime<Utc>>,
     pub archived_at: Option<DateTime<Utc>>,
 }
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mention {
+    pub user_id: i64,
+    pub muted: bool,
+}

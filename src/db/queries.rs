@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::models::{Item, ItemSource, ItemStatus, Schedule, ScheduleStatus};
+use super::models::{Item, ItemSource, ItemStatus, Mention, Schedule, ScheduleStatus};
 
 type SqlResult<T> = rusqlite::Result<T>;
 
@@ -337,6 +337,89 @@ pub fn set_guild_log_channel(
             log_channel_id = excluded.log_channel_id,
             updated_at = excluded.updated_at",
         params![guild_id, channel_id, now_string()],
+    )?;
+    Ok(())
+}
+
+pub fn list_active_schedules(conn: &Connection) -> SqlResult<Vec<Schedule>> {
+    let mut stmt =
+        conn.prepare("SELECT * FROM schedule_messages WHERE status = 'active' ORDER BY id")?;
+    let rows = stmt.query_map([], map_schedule)?;
+    rows.collect()
+}
+
+pub fn insert_item_mentions(conn: &Connection, item_id: i64, user_ids: &[i64]) -> SqlResult<()> {
+    let now = now_string();
+    for user_id in user_ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO presentation_mentions
+                (item_id, user_id, muted, created_at, updated_at)
+             VALUES (?1, ?2, 0, ?3, ?3)",
+            params![item_id, user_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn get_item_mentions(conn: &Connection, item_id: i64) -> SqlResult<Vec<Mention>> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, muted FROM presentation_mentions
+          WHERE item_id = ?1
+          ORDER BY user_id",
+    )?;
+    let rows = stmt.query_map([item_id], |row| {
+        Ok(Mention {
+            user_id: row.get(0)?,
+            muted: row.get::<_, i64>(1)? != 0,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn toggle_item_mute(conn: &Connection, item_id: i64, user_id: i64) -> SqlResult<Option<bool>> {
+    let current: Option<i64> = conn
+        .query_row(
+            "SELECT muted FROM presentation_mentions WHERE item_id = ?1 AND user_id = ?2",
+            params![item_id, user_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let muted = current == 0;
+    conn.execute(
+        "UPDATE presentation_mentions
+            SET muted = ?3, updated_at = ?4
+          WHERE item_id = ?1 AND user_id = ?2",
+        params![item_id, user_id, if muted { 1 } else { 0 }, now_string()],
+    )?;
+    Ok(Some(muted))
+}
+
+pub fn reminder_delivered(conn: &Connection, item_id: i64, kind: &str) -> SqlResult<bool> {
+    conn.query_row(
+        "SELECT 1 FROM reminder_deliveries WHERE item_id = ?1 AND kind = ?2",
+        params![item_id, kind],
+        |_| Ok(true),
+    )
+    .optional()
+    .map(|value| value.unwrap_or(false))
+}
+
+pub fn mark_reminder_delivered(conn: &Connection, item_id: i64, kind: &str) -> SqlResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO reminder_deliveries (item_id, kind, sent_at)
+         VALUES (?1, ?2, ?3)",
+        params![item_id, kind, now_string()],
+    )?;
+    Ok(())
+}
+
+pub fn clear_reminder_deliveries(conn: &Connection, item_id: i64) -> SqlResult<()> {
+    conn.execute(
+        "DELETE FROM reminder_deliveries WHERE item_id = ?1",
+        [item_id],
     )?;
     Ok(())
 }

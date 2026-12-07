@@ -62,5 +62,24 @@ CREATE TABLE IF NOT EXISTS guild_config (
     updated_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS presentation_mentions (
+    item_id     INTEGER NOT NULL REFERENCES presentation_items(id),
+    user_id     INTEGER NOT NULL,
+    muted       INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (item_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mentions_user
+    ON presentation_mentions (user_id);
+
+CREATE TABLE IF NOT EXISTS reminder_deliveries (
+    item_id     INTEGER NOT NULL REFERENCES presentation_items(id),
+    kind        TEXT NOT NULL,
+    sent_at     TEXT NOT NULL,
+    PRIMARY KEY (item_id, kind)
+);
+
 INSERT OR IGNORE INTO schema_migrations (version, applied_at)
 VALUES (1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));

@@ -42,7 +42,7 @@ For development, use `cargo run`. No privileged Discord intents are required.
 ## Use
 
 ```
-/schedule create channel:#presentations title:"Physics" class_day:Friday start_date:2026-12-04
+/schedule create channel:#presentations title:"Physics" class_day:Friday start_date:2026-12-04 timezone:Europe/Berlin
 /schedule import schedule_id:1 file:<attachment>
 /schedule show schedule_id:1
 /schedule list
@@ -56,17 +56,30 @@ For development, use `cargo run`. No privileged Discord intents are required.
 /item reschedule item_id:2 date:2026-12-18
 
 /config log_channel channel:#bot-log
+
+/test ping item_id:2
+/test dm item_id:2
 ```
 
-`start_date` must fall on the selected class day. The posted schedule has **Done / Advance** and **Skip** buttons; stale clicks are rejected safely.
+`start_date` must fall on the selected class day. `timezone` is an IANA name
+(default `UTC`) used for Discord timestamps and reminder times. The posted
+schedule has **Done / Advance** and **Skip** buttons; stale clicks are rejected
+safely.
 
-CSV import is semicolon-delimited with a header:
+CSV import is semicolon-delimited with a header. The optional `discord_ids`
+column accepts comma-separated user IDs:
 
 ```csv
-who;theme
-Alice & Bob;Rust ownership
-Carol;Async runtimes
+who;theme;discord_ids
+Alice & Bob;Rust ownership;123456789012345678,234567890123456789
+Carol;Async runtimes;345678901234567890
 ```
+
+For each pending presentation the bot sends a channel ping and a DM at 07:30 in
+the schedule timezone 1 week, 3 days, 1 day before, and on the class day. Each
+DM has a **Mute this presentation** button that stops reminders for that
+presenter and presentation. Use `/test ping` and `/test dm` to verify delivery
+without waiting for a reminder window.
 
 ## Licence
 

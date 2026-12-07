@@ -12,8 +12,23 @@ pub async fn handle(
     framework: poise::FrameworkContext<'_, Data, Error>,
     component: &serenity::ComponentInteraction,
 ) -> Result<(), Error> {
+    let http = &framework.serenity_context.http;
+    let data = framework.user_data;
+
     let mut parts = component.data.custom_id.split(':');
     let action = parts.next().unwrap_or_default();
+
+    if action == "mute" {
+        let item_id = parts.next().and_then(|value| value.parse::<i64>().ok());
+        if parts.next().is_some() {
+            return Ok(());
+        }
+        let Some(item_id) = item_id else {
+            return Ok(());
+        };
+        return handle_mute(http, data, component, item_id).await;
+    }
+
     let schedule_id = parts.next().and_then(|value| value.parse::<i64>().ok());
     let item_id = parts.next().and_then(|value| value.parse::<i64>().ok());
 
@@ -24,8 +39,6 @@ pub async fn handle(
         return Ok(());
     }
 
-    let http = &framework.serenity_context.http;
-    let data = framework.user_data;
     let actor = Some(component.user.id.get() as i64);
 
     let authorized = {
@@ -78,6 +91,75 @@ pub async fn handle(
         }
     }
 
+    Ok(())
+}
+
+async fn handle_mute(
+    http: &serenity::Http,
+    data: &Data,
+    component: &serenity::ComponentInteraction,
+    item_id: i64,
+) -> Result<(), Error> {
+    let user_id = component.user.id.get() as i64;
+    let state = {
+        let conn = data.pool.get()?;
+        q::toggle_item_mute(&conn, item_id, user_id)?
+    };
+
+    let Some(muted) = state else {
+        respond_visible(
+            component,
+            http,
+            "You are not listed as a presenter for that presentation.",
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let (label, style) = if muted {
+        ("Unmute this presentation", serenity::ButtonStyle::Success)
+    } else {
+        ("Mute this presentation", serenity::ButtonStyle::Secondary)
+    };
+    let row = serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new(format!("mute:{item_id}"))
+            .label(label)
+            .style(style),
+    ]);
+    if let Err(error) = component
+        .channel_id
+        .edit_message(
+            http,
+            component.message.id,
+            serenity::EditMessage::new().components(vec![row]),
+        )
+        .await
+    {
+        tracing::warn!(%error, item_id, "could not update mute button");
+    }
+
+    let text = if muted {
+        "Muted reminders for this presentation."
+    } else {
+        "Unmuted reminders for this presentation."
+    };
+    respond_visible(component, http, text).await?;
+    Ok(())
+}
+
+async fn respond_visible(
+    component: &serenity::ComponentInteraction,
+    http: &serenity::Http,
+    content: &str,
+) -> Result<(), Error> {
+    component
+        .create_response(
+            http,
+            serenity::CreateInteractionResponse::Message(
+                serenity::CreateInteractionResponseMessage::new().content(content),
+            ),
+        )
+        .await?;
     Ok(())
 }
 

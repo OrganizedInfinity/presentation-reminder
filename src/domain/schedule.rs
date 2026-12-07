@@ -89,7 +89,7 @@ pub fn create(
 pub fn append_items(
     conn: &mut Connection,
     schedule_id: i64,
-    entries: &[(String, String)],
+    entries: &[(String, String, Vec<i64>)],
     source: ItemSource,
     actor_id: Option<i64>,
 ) -> Result<Outcome, DomainError> {
@@ -98,7 +98,7 @@ pub fn append_items(
             "there are no entries to add".to_string(),
         ));
     }
-    for (who, _) in entries {
+    for (who, _, _) in entries {
         if who.trim().is_empty() {
             return Err(DomainError::InvalidInput(
                 "a presenter name cannot be empty".to_string(),
@@ -110,8 +110,8 @@ pub fn append_items(
     let schedule = load_active_schedule(&tx, schedule_id)?;
     let base = q::next_position(&tx, schedule_id)?;
 
-    for (offset, (who, theme)) in entries.iter().enumerate() {
-        q::insert_item(
+    for (offset, (who, theme, discord_ids)) in entries.iter().enumerate() {
+        let item_id = q::insert_item(
             &tx,
             schedule_id,
             base + offset as i64,
@@ -119,6 +119,7 @@ pub fn append_items(
             theme.trim(),
             source,
         )?;
+        q::insert_item_mentions(&tx, item_id, discord_ids)?;
     }
 
     recompute_dates(&tx, schedule_id)?;
@@ -156,7 +157,7 @@ pub fn add_item(
     append_items(
         conn,
         schedule_id,
-        &[(who.to_string(), theme.to_string())],
+        &[(who.to_string(), theme.to_string(), Vec::new())],
         ItemSource::Manual,
         actor_id,
     )
@@ -513,6 +514,7 @@ pub fn recompute_dates(conn: &Connection, schedule_id: i64) -> Result<(), Domain
     {
         let date = dates::add_weeks(anchor, index as i64);
         if item.scheduled_date != Some(date) {
+            q::clear_reminder_deliveries(conn, item.id)?;
             q::update_item_date(conn, item.id, date)?;
         }
     }
@@ -557,9 +559,9 @@ mod tests {
     fn seeded(pool: &Pool, names: &[(&str, &str)]) -> Schedule {
         let mut conn = pool.get().unwrap();
         let schedule = create(&mut conn, new_schedule(), Some(9)).unwrap().schedule;
-        let entries: Vec<(String, String)> = names
+        let entries: Vec<(String, String, Vec<i64>)> = names
             .iter()
-            .map(|(who, theme)| (who.to_string(), theme.to_string()))
+            .map(|(who, theme)| (who.to_string(), theme.to_string(), Vec::new()))
             .collect();
         append_items(
             &mut conn,
@@ -786,8 +788,8 @@ mod tests {
         let mut conn = pool.get().unwrap();
 
         let entries = vec![
-            ("Bob".to_string(), "B".to_string()),
-            ("Carol".to_string(), "C".to_string()),
+            ("Bob".to_string(), "B".to_string(), vec![42]),
+            ("Carol".to_string(), "C".to_string(), vec![43, 44]),
         ];
         append_items(&mut conn, schedule.id, &entries, ItemSource::Csv, None).unwrap();
 
@@ -795,5 +797,61 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[1].source, ItemSource::Csv);
         assert_eq!(items[2].scheduled_date, Some(date(2026, 12, 18)));
+        assert_eq!(
+            q::get_item_mentions(&conn, items[1].id)
+                .unwrap()
+                .into_iter()
+                .map(|mention| mention.user_id)
+                .collect::<Vec<_>>(),
+            vec![42]
+        );
+        assert_eq!(q::get_item_mentions(&conn, items[2].id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn changing_dates_clears_old_reminder_deliveries() {
+        let pool = pool();
+        let schedule = seeded(&pool, &[("Alice", "A"), ("Bob", "B")]);
+        let mut conn = pool.get().unwrap();
+        let all = items(&conn, schedule.id);
+        let alice = all.iter().find(|item| item.who == "Alice").unwrap();
+        let bob = all.iter().find(|item| item.who == "Bob").unwrap();
+
+        q::mark_reminder_delivered(&conn, bob.id, "week").unwrap();
+        assert!(q::reminder_delivered(&conn, bob.id, "week").unwrap());
+
+        remove_item(&mut conn, alice.id, None).unwrap();
+        assert!(!q::reminder_delivered(&conn, bob.id, "week").unwrap());
+    }
+
+    #[test]
+    fn muting_is_per_item_and_per_user() {
+        let pool = pool();
+        let mut conn = pool.get().unwrap();
+        let schedule = create(&mut conn, new_schedule(), Some(9)).unwrap().schedule;
+        let entries = vec![
+            ("Alice".to_string(), "A".to_string(), vec![7, 8]),
+            ("Bob".to_string(), "B".to_string(), vec![8]),
+        ];
+        append_items(&mut conn, schedule.id, &entries, ItemSource::Csv, None).unwrap();
+        let items = items(&conn, schedule.id);
+
+        assert_eq!(
+            q::toggle_item_mute(&conn, items[0].id, 7).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            q::toggle_item_mute(&conn, items[0].id, 7).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            q::toggle_item_mute(&conn, items[0].id, 8).unwrap(),
+            Some(true)
+        );
+        assert_eq!(q::toggle_item_mute(&conn, items[1].id, 7).unwrap(), None);
+        assert_eq!(
+            q::toggle_item_mute(&conn, items[1].id, 8).unwrap(),
+            Some(true)
+        );
     }
 }

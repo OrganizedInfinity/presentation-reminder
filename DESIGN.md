@@ -5,7 +5,8 @@
 A small Discord bot that owns the class presentation queue. It posts schedule
 messages into one or more channels, tracks each message and its entries in
 SQLite, highlights who is up next, advances the queue through Discord buttons,
-supports CSV import, and records every transition in a log channel.
+supports CSV import, pings presenters with scheduled channel reminders and DMs,
+and records every transition in a log channel.
 
 ### Goals
 
@@ -13,6 +14,9 @@ supports CSV import, and records every transition in a log channel.
 - Durable state: messages, entries, dates, and lifecycle flags survive restarts.
 - Edits stay in sync: every mutation re-renders the tracked Discord message.
 - Simple operations: one primary "Done / Advance" button per schedule message.
+- Scheduled reminders: channel pings and DMs at 07:30 local time on the class
+  day and 1 week, 3 days, and 1 day before.
+- Presenter control: each reminder DM has a per-presentation mute button.
 - Minimal moving parts: one process, one SQLite file, no external services.
 - Soft deletes: entries and whole schedules can be removed and restored.
 
@@ -21,6 +25,7 @@ supports CSV import, and records every transition in a log channel.
 - Per-user permissions, OAuth, dashboards, or a web UI.
 - Recurring arbitrary cron schedules (only "one presentation per class day").
 - Multiple time zones per schedule, localization, or multi-guild admin tooling.
+- Per-user reminder preferences beyond muting one presentation.
 - Rich pagination of very long queues. A schedule is expected to hold tens of
   entries, not thousands.
 
@@ -139,6 +144,26 @@ CREATE TABLE transition_log (
 );
 
 CREATE INDEX idx_log_schedule ON transition_log (schedule_id, created_at);
+
+-- Presenter Discord IDs attached to a presentation slot.
+CREATE TABLE presentation_mentions (
+    item_id     INTEGER NOT NULL REFERENCES presentation_items(id),
+    user_id     INTEGER NOT NULL,              -- Discord snowflake
+    muted       INTEGER NOT NULL DEFAULT 0,    -- per item + user
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (item_id, user_id)
+);
+
+CREATE INDEX idx_mentions_user ON presentation_mentions (user_id);
+
+-- Prevents duplicate reminders after a restart or overlapping tick.
+CREATE TABLE reminder_deliveries (
+    item_id     INTEGER NOT NULL REFERENCES presentation_items(id),
+    kind        TEXT NOT NULL,                 -- week | three_days | day | same_day
+    sent_at     TEXT NOT NULL,
+    PRIMARY KEY (item_id, kind)
+);
 ```
 
 ### 3.2 Status model
@@ -160,7 +185,8 @@ resolved. Only `pending` items receive upcoming dates and are candidates for
 - Discord snowflakes (`guild_id`, `channel_id`, `message_id`, `actor_id`) are
   stored as `i64`; current snowflakes fit comfortably.
 - Timestamps are UTC ISO-8601 strings (`2026-12-07T18:00:00Z`). The schedule's
-  `timezone` is applied only at presentation time.
+  `timezone` is applied when rendering dates and when calculating reminder
+  times.
 - Money-shots: the message and its entries are written in a single transaction,
   then the Discord message is edited. If the edit fails, the DB still reflects
   the intended state and the next render retries.
@@ -235,11 +261,11 @@ fails, re-post and store the new `message_id`.
 
 ### 5.1 Command surface
 
-Group commands under `/schedule`, `/item`, and `/config`.
+Group commands under `/schedule`, `/item`, `/config`, and `/test`.
 
 | Command | Purpose |
 | --- | --- |
-| `/schedule create channel title class_day start_date [csv]` | Create a schedule, optionally import entries, then post. |
+| `/schedule create channel title class_day start_date [timezone] [csv]` | Create a schedule, optionally import presenters and Discord IDs, then post. |
 | `/schedule import schedule_id file` | Append CSV rows to an existing schedule and re-render. |
 | `/schedule show schedule_id` | Render a preview / force a refresh. |
 | `/schedule list [channel]` | List tracked schedules with IDs and status. |
@@ -251,6 +277,8 @@ Group commands under `/schedule`, `/item`, and `/config`.
 | `/item skip item_id [move_to_end]` | Skip a session; optionally defer to queue end. |
 | `/item reschedule item_id date` | Move an entry to an explicit class date. |
 | `/config log_channel channel` | Set the guild-wide audit log channel. |
+| `/test ping item_id` | Send the channel reminder ping immediately (admin only). |
+| `/test dm item_id` | Send reminder DMs immediately (admin only). |
 
 `class_day` is a Discord choice parameter, so clients render it as a dropdown
 (Monday through Sunday). Management commands are gated by a single optional
@@ -261,12 +289,13 @@ only permission model; no per-command ACLs.
 
 1. Validate `start_date` falls on `class_weekday`; if not, return an ephemeral
    error with the next valid date.
-2. Insert `schedule_messages` (status `active`).
-3. If a CSV attachment is present, parse it (Section 9) and insert items in
-   order; otherwise insert nothing.
-4. Assign dates via `recompute_dates` (Section 7).
-5. Post the rendered message to `channel`, store `message_id`.
-6. Write `transition_log` rows for creation/import and emit log embeds.
+2. Validate `timezone` is an IANA name (default `UTC`).
+3. Insert `schedule_messages` (status `active`).
+4. If a CSV attachment is present, parse it (Section 9) and insert items and
+   presenter IDs in order; otherwise insert nothing.
+5. Assign dates via `recompute_dates` (Section 7).
+6. Post the rendered message to `channel`, store `message_id`.
+7. Write `transition_log` rows for creation/import and emit log embeds.
 
 ### 5.3 Advance flow ("Done / Advance" button)
 
@@ -293,8 +322,13 @@ clicking simultaneously safe: exactly one update wins. The stale-button check
 additionally protects after a restart when `item_id` no longer matches.
 
 The button is usable by anyone who can see the channel; no confirmations, no
-modals. Optionally add a second "Skip" button with
-`skip:<schedule_id>:<item_id>` that calls the same skip logic as `/item skip`.
+modals. A second "Skip" button uses `skip:<schedule_id>:<item_id>` and calls the
+same skip logic as `/item skip`.
+
+Reminder DMs carry one `mute:<item_id>` button. Clicking it toggles
+`presentation_mentions.muted` for the clicking user and that item only. The
+handler verifies the user is attached to the item, updates the button label, and
+future channel pings and DMs omit that user.
 
 ### 5.4 Command response convention
 
@@ -464,10 +498,14 @@ state change — log the error and continue.
 Format: semicolon-delimited with a header row.
 
 ```csv
-who;theme
-Alice & Bob;Rust ownership
-Carol;Async runtimes
+who;theme;discord_ids
+Alice & Bob;Rust ownership;123456789012345678,234567890123456789
+Carol;Async runtimes;345678901234567890
 ```
+
+`discord_ids` is optional and comma-separated; `<@123>` and `<@!123>` forms are
+also accepted. The first two columns may appear in any order as long as the
+headers are present.
 
 Parsing:
 
@@ -489,17 +527,49 @@ Rules:
 
 - Accept attachments up to a modest cap (for example 1 MiB / 500 rows).
 - Strip a UTF-8 BOM and tolerate CRLF; trim whitespace on both fields.
-- Reject the whole import if the header is missing/unknown, to avoid silently
-  importing garbage. Skip empty rows, reporting their line numbers.
-- Import is atomic: insert all items in one transaction, then recompute dates and
-  re-render once.
+- Reject the whole import if `who` or `theme` headers are missing, to avoid
+  silently importing garbage. Skip empty rows, reporting their line numbers.
+- Reject an invalid Discord ID with the row number; duplicate IDs are ignored.
+- Import is atomic: insert all items and mentions in one transaction, then
+  recompute dates and re-render once.
 - `/schedule create ... csv:<attachment>` creates and imports; `/schedule import
   schedule_id file:<attachment>` appends to an existing schedule.
 - Source is recorded as `csv` for traceability.
 
 ---
 
-## 10. Configuration
+## 10. Reminders & Presenter Mentions
+
+A background task starts with the framework, checks every 60 seconds, and sends
+reminders for pending items on active schedules:
+
+| Reminder | Target |
+| --- | --- |
+| 1 week before | `scheduled_date - 7 days` at 07:30 in `schedule.timezone` |
+| 3 days before | `scheduled_date - 3 days` at 07:30 |
+| 1 day before | `scheduled_date - 1 day` at 07:30 |
+| Class day | `scheduled_date` at 07:30 |
+
+Rules:
+
+- A reminder is due when `now >= target` and `now < target + 24h`, so a restart
+  shortly after 07:30 still delivers it.
+- `reminder_deliveries` is checked before sending and written after, preventing
+  duplicates across ticks and restarts.
+- Dates are recalculated when the queue changes; if an item's date changes, its
+  delivery rows are cleared so the new date gets fresh reminders.
+- The channel ping mentions only unmuted presenter IDs and is sent to
+  `schedule.channel_id`; at most 20 IDs are mentioned per message.
+- Each unmuted presenter also receives a DM with the date, theme, and a
+  `mute:<item_id>` button. DM failures are logged and do not block other DMs.
+- Muting is per `(item, user)` and affects both the channel mention and future
+  DMs. The button state is toggled in place on the reminder message.
+- `/test ping` and `/test dm` use the same delivery helpers, so operators can
+  verify permissions and DMs immediately.
+
+---
+
+## 11. Configuration
 
 Environment (`.env`, never committed):
 
@@ -520,7 +590,7 @@ RUST_LOG=info
 
 ---
 
-## 11. Project Layout
+## 12. Project Layout
 
 ```text
 presentation-reminder/
@@ -543,7 +613,8 @@ presentation-reminder/
     ├── discord/
     │   ├── mod.rs         # poise framework impl, Data
     │   ├── commands.rs    # /schedule, /item, /config handlers
-    │   ├── components.rs  # button handlers
+    │   ├── components.rs  # advance/skip/mute handlers
+    │   ├── reminders.rs   # 07:30 ticker, channel pings, DMs, test helpers
     │   ├── render.rs      # ScheduleView -> embed + action row
     │   └── audit.rs       # transition_log + Discord log embeds
     └── error.rs           # domain errors -> user-facing strings
@@ -558,7 +629,7 @@ Layer boundaries:
 
 ---
 
-## 12. Error Handling & Edge Cases
+## 13. Error Handling & Edge Cases
 
 - **Stale button**: `custom_id` item no longer current → ephemeral "queue already
   moved"; no DB write.
@@ -578,7 +649,7 @@ Layer boundaries:
 
 ---
 
-## 13. Testing Strategy
+## 14. Testing Strategy
 
 - **Unit tests (`domain/dates.rs`)**: weekday validation, `recompute_dates`
   across done/pending/skipped mixes, skip-to-end, explicit reschedule ordering,
@@ -586,7 +657,9 @@ Layer boundaries:
 - **Unit tests (`domain/csv_import.rs`)**: BOM, CRLF, quoted `who`, empty rows,
   missing header, oversized input.
 - **Repository tests**: in-memory SQLite, migrations, soft-delete visibility,
-  compare-and-set advance, restore renumbering.
+  compare-and-set advance, restore renumbering, mention insertion, mute toggles.
+- **Reminder tests**: offset/07:30 calculation, timezone conversion, duplicate
+  delivery guard.
 - **Render tests**: snapshot of embed text and button `custom_id` for
   current/next/done/skipped states.
 - **Manual/integration**: one test guild, click paths for advance, skip, remove,
@@ -594,9 +667,8 @@ Layer boundaries:
 
 ---
 
-## 14. Explicitly Out of Scope
+## 15. Explicitly Out of Scope
 
-- Recurring reminders/pings ("you're up in 2 days" DMs).
 - Reactions-based voting or attendance tracking.
 - Webhooks, external calendars, or multi-guild administration.
 - Hard-delete cleanup tooling (can be a manual SQL task).

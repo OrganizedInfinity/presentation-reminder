@@ -188,7 +188,7 @@ fn display_theme(item: &Item) -> String {
     truncate_chars(escape_markdown(item.theme.trim()), MAX_THEME_LEN)
 }
 
-fn escape_markdown(value: &str) -> String {
+pub(crate) fn escape_markdown(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         if matches!(ch, '\\' | '*' | '_' | '~' | '`' | '|') {
@@ -208,11 +208,11 @@ fn unix_at_noon(date: NaiveDate, tz: Tz) -> i64 {
     }
 }
 
-fn date_ts(date: NaiveDate, tz: Tz) -> String {
+pub(crate) fn date_ts(date: NaiveDate, tz: Tz) -> String {
     format!("<t:{}:d>", unix_at_noon(date, tz))
 }
 
-fn relative_ts(date: NaiveDate, tz: Tz) -> String {
+pub(crate) fn relative_ts(date: NaiveDate, tz: Tz) -> String {
     format!("<t:{}:R>", unix_at_noon(date, tz))
 }
 
