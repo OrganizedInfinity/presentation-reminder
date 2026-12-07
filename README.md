@@ -1,4 +1,4 @@
---> [!NOTE]
+> [!NOTE]
 > This project was written entirely by AI.
 
 
