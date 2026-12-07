@@ -1,0 +1,114 @@
+pub mod audit;
+pub mod commands;
+pub mod components;
+pub mod render;
+
+use poise::serenity_prelude as serenity;
+
+use crate::db::models::{Item, Schedule};
+use crate::discord::render::RenderedSchedule;
+
+pub fn build_message(
+    rendered: &RenderedSchedule,
+) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>) {
+    let embed = serenity::CreateEmbed::new()
+        .title(rendered.title.clone())
+        .description(rendered.description.clone())
+        .color(rendered.color);
+
+    let mut buttons = Vec::new();
+    if let Some(custom_id) = &rendered.advance_custom_id {
+        buttons.push(
+            serenity::CreateButton::new(custom_id.clone())
+                .label(rendered.advance_label.clone())
+                .style(serenity::ButtonStyle::Primary),
+        );
+    }
+    if let Some(custom_id) = &rendered.skip_custom_id {
+        buttons.push(
+            serenity::CreateButton::new(custom_id.clone())
+                .label("Skip")
+                .style(serenity::ButtonStyle::Secondary),
+        );
+    }
+
+    let components = if buttons.is_empty() {
+        Vec::new()
+    } else {
+        vec![serenity::CreateActionRow::Buttons(buttons)]
+    };
+
+    (embed, components)
+}
+
+pub async fn post_schedule(
+    http: &serenity::Http,
+    channel_id: i64,
+    rendered: &RenderedSchedule,
+) -> Result<u64, serenity::Error> {
+    let channel = serenity::ChannelId::new(channel_id as u64);
+    let (embed, components) = build_message(rendered);
+    let message = channel
+        .send_message(
+            http,
+            serenity::CreateMessage::new()
+                .embed(embed)
+                .components(components),
+        )
+        .await?;
+    Ok(message.id.get())
+}
+
+pub async fn edit_schedule(
+    http: &serenity::Http,
+    schedule: &Schedule,
+    rendered: &RenderedSchedule,
+) -> Result<(), serenity::Error> {
+    let Some(message_id) = schedule.message_id else {
+        return Ok(());
+    };
+
+    let channel = serenity::ChannelId::new(schedule.channel_id as u64);
+    let (embed, components) = build_message(rendered);
+    channel
+        .edit_message(
+            http,
+            serenity::MessageId::new(message_id as u64),
+            serenity::EditMessage::new()
+                .embed(embed)
+                .components(components),
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn sync_schedule(
+    http: &serenity::Http,
+    pool: &crate::db::Pool,
+    schedule_id: i64,
+) -> Result<(), crate::error::BotError> {
+    let (schedule, items) = {
+        let conn = pool.get()?;
+        let schedule = crate::db::queries::get_schedule(&conn, schedule_id)?
+            .ok_or(crate::error::DomainError::NotFound("schedule"))?;
+        let items: Vec<Item> = crate::db::queries::get_items(&conn, schedule_id)?;
+        (schedule, items)
+    };
+
+    let rendered = render::render_schedule(&schedule, &items);
+
+    if schedule.message_id.is_some() {
+        if let Err(error) = edit_schedule(http, &schedule, &rendered).await {
+            tracing::warn!(%error, "could not edit schedule message, reposting");
+            let message_id = post_schedule(http, schedule.channel_id, &rendered).await?;
+            let conn = pool.get()?;
+            crate::db::queries::set_message_id(&conn, schedule.id, message_id as i64)?;
+        }
+    } else {
+        let message_id = post_schedule(http, schedule.channel_id, &rendered).await?;
+        let conn = pool.get()?;
+        crate::db::queries::set_message_id(&conn, schedule.id, message_id as i64)?;
+    }
+
+    Ok(())
+}
